@@ -15,7 +15,7 @@ Built with **Next.js**, **FastAPI**, **Pandas**, **Plotly**, and **Groq AI**.
 - 🔍 Missing value analysis
 - 📉 Correlation heatmap
 - 📦 Data type detection
-- 🤖 AI Data Agent for questions about extracted data and PDF content
+- 🤖 Conversational AI Data Agent for dataset questions and evidence-backed follow-ups
 - ⚡ Fast API backend
 - 🎨 Modern responsive UI
 
@@ -180,7 +180,7 @@ tablyze/
 3. FastAPI processes the extracted dataset using Pandas.
 4. Statistical summaries are generated.
 5. Correlations and missing values are computed.
-6. The Data Agent can use PDF narrative text alongside table analysis to answer questions.
+6. The Data Agent can answer follow-up questions using recent conversation context to resolve references; findings remain grounded in current table analysis or extracted PDF text.
 7. Results are displayed in an interactive dashboard.
 
 ---

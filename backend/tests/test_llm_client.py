@@ -130,6 +130,52 @@ class LLMClientTests(unittest.TestCase):
                 self.assertEqual(llm_client.complete(self.messages), "ok")
         self.assertEqual(request.call_count, 2)
 
+    def test_retries_rate_limit_after_provider_cooldown(self):
+        response = {"message": {"content": "ok"}}
+        rate_limit_body = json.dumps(
+            {"error": {"message": "Please try again in 17.5s."}}
+        ).encode("utf-8")
+        with patch.dict(os.environ, {"LLM_PROVIDER": "ollama"}, clear=True):
+            with patch(
+                "agent.llm_client.urlopen",
+                side_effect=[
+                    urllib.error.HTTPError(
+                        "http://localhost:11434/api/chat",
+                        429,
+                        "Too Many Requests",
+                        {},
+                        io.BytesIO(rate_limit_body),
+                    ),
+                    FakeResponse(response),
+                ],
+            ) as request:
+                with patch("agent.llm_client.time.sleep") as sleep:
+                    self.assertEqual(llm_client.complete(self.messages), "ok")
+
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(18)
+
+    def test_rate_limit_with_long_cooldown_is_not_retried(self):
+        rate_limit_body = json.dumps(
+            {"error": {"message": "Please try again in 90s."}}
+        ).encode("utf-8")
+        error = urllib.error.HTTPError(
+            "http://localhost:11434/api/chat",
+            429,
+            "Too Many Requests",
+            {},
+            io.BytesIO(rate_limit_body),
+        )
+        with patch.dict(os.environ, {"LLM_PROVIDER": "ollama"}, clear=True):
+            with patch("agent.llm_client.urlopen", side_effect=error) as request:
+                with patch("agent.llm_client.time.sleep") as sleep:
+                    with self.assertRaises(llm_client.LLMError) as raised:
+                        llm_client.complete(self.messages)
+
+        self.assertEqual(request.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(raised.exception.status_code, 429)
+
     def test_retries_timeout_once(self):
         response = {"message": {"content": "ok"}}
         with patch.dict(os.environ, {"LLM_PROVIDER": "ollama"}, clear=True):

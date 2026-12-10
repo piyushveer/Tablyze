@@ -1,5 +1,6 @@
 export type AgentEvidence = {
   finding: string;
+  evidence?: string;
   source: string;
   value: unknown;
 };
@@ -9,6 +10,12 @@ export type InvestigationStep = {
   tool: string;
   reason: string;
   summary: string;
+  error?: string;
+};
+
+export type ConversationMessage = {
+  role: "user" | "assistant";
+  content: string;
 };
 
 export type InvestigateResponse = {
@@ -23,9 +30,15 @@ export type AgentErrorCode =
   | "no_dataset"
   | "invalid_question"
   | "llm_unavailable"
+  | "llm_rate_limited"
   | "agent_failure"
   | "tool_failure"
+  | "invalid_conversation_history"
   | "unknown";
+
+export const MAX_CONVERSATION_MESSAGES = 20;
+const MAX_CONVERSATION_MESSAGE_CHARS = 4_000;
+const MAX_CONVERSATION_CONTEXT_CHARS = 12_000;
 
 export class InvestigateError extends Error {
   readonly code: AgentErrorCode;
@@ -41,8 +54,12 @@ const ERROR_MESSAGES: Record<string, string> = {
   no_dataset:
     "No dataset is loaded on the server. Upload your CSV or PDF again, then investigate.",
   invalid_question: "Enter a question before investigating.",
+  invalid_conversation_history:
+    "The conversation history is invalid or too long. Clear the conversation and try again.",
   llm_unavailable:
     "The analysis assistant is unavailable. Check the configured LLM provider and API key, then try again.",
+  llm_rate_limited:
+    "The AI provider is temporarily at its token limit. Wait for the rate limit window to clear, then try again.",
   agent_failure: "The investigation could not be completed. Please try again.",
   tool_failure:
     "A dataset analysis step failed during investigation. Try a narrower question or re-upload your file.",
@@ -54,8 +71,10 @@ function normalizeErrorCode(raw: unknown): AgentErrorCode {
     code === "no_dataset" ||
     code === "invalid_question" ||
     code === "llm_unavailable" ||
+    code === "llm_rate_limited" ||
     code === "agent_failure" ||
-    code === "tool_failure"
+    code === "tool_failure" ||
+    code === "invalid_conversation_history"
   ) {
     return code;
   }
@@ -89,6 +108,7 @@ function parseSuccessPayload(data: unknown): InvestigateResponse {
         )
         .map((item) => ({
           finding: String(item.finding ?? ""),
+          evidence: typeof item.evidence === "string" ? item.evidence : undefined,
           source: String(item.source ?? ""),
           value: item.value,
         }))
@@ -106,11 +126,12 @@ function parseSuccessPayload(data: unknown): InvestigateResponse {
           (item): item is Record<string, unknown> =>
             Boolean(item) && typeof item === "object"
         )
-        .map((item) => ({
-          step: Number(item.step),
+        .map((item, index) => ({
+          step: Number(item.step ?? index + 1),
           tool: String(item.tool ?? ""),
           reason: String(item.reason ?? ""),
           summary: String(item.summary ?? ""),
+          error: typeof item.error === "string" ? item.error : undefined,
         }))
         .filter((item) => Number.isInteger(item.step) && item.tool.length > 0)
     : undefined;
@@ -124,10 +145,70 @@ function parseSuccessPayload(data: unknown): InvestigateResponse {
   };
 }
 
-export async function investigateDataset(question: string): Promise<InvestigateResponse> {
+function limitConversationHistory(
+  history: ConversationMessage[]
+): ConversationMessage[] | null {
+  if (!Array.isArray(history) || history.length % 2 !== 0) return null;
+
+  const recent = history.slice(-MAX_CONVERSATION_MESSAGES);
+  const bounded: ConversationMessage[] = [];
+  let totalChars = 0;
+
+  for (let index = recent.length - 2; index >= 0; index -= 2) {
+    const userMessage = recent[index];
+    const assistantMessage = recent[index + 1];
+    if (
+      userMessage.role !== "user" ||
+      assistantMessage.role !== "assistant" ||
+      !userMessage.content.trim() ||
+      !assistantMessage.content.trim()
+    ) {
+      return null;
+    }
+
+    const userContent = userMessage.content.trim();
+    const assistantContent = assistantMessage.content.trim();
+    if (
+      userContent.length > MAX_CONVERSATION_MESSAGE_CHARS ||
+      assistantContent.length > MAX_CONVERSATION_MESSAGE_CHARS
+    ) {
+      continue;
+    }
+
+    const exchangeChars = userContent.length + assistantContent.length;
+    if (totalChars + exchangeChars > MAX_CONVERSATION_CONTEXT_CHARS) continue;
+
+    totalChars += exchangeChars;
+    bounded.unshift(
+      { role: "user", content: userContent },
+      { role: "assistant", content: assistantContent }
+    );
+  }
+
+  return bounded;
+}
+
+export async function investigateDataset(
+  question: string,
+  conversationHistory: ConversationMessage[] = []
+): Promise<InvestigateResponse> {
   const trimmed = question.trim();
   if (!trimmed) {
     throw new InvestigateError(ERROR_MESSAGES.invalid_question, "invalid_question");
+  }
+  if (trimmed.length > 4_000) {
+    throw new InvestigateError(
+      "Questions must be 4000 characters or fewer.",
+      "invalid_question"
+    );
+  }
+  const boundedConversationHistory =
+    limitConversationHistory(conversationHistory);
+  if (!boundedConversationHistory) {
+    throw new InvestigateError(
+      ERROR_MESSAGES.invalid_conversation_history,
+      "invalid_conversation_history"
+    );
   }
 
   let response: Response;
@@ -135,7 +216,10 @@ export async function investigateDataset(question: string): Promise<InvestigateR
     response = await fetch("/api/agent/investigate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question: trimmed }),
+      body: JSON.stringify({
+        question: trimmed,
+        conversation_history: boundedConversationHistory,
+      }),
     });
   } catch {
     throw new InvestigateError(

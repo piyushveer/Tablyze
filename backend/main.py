@@ -5,7 +5,7 @@ import math
 import sys
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 # Ensure the backend directory is in sys.path for serverless and nested imports
@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from cache import RedisCache
 from analysis import (
     _classify_column,
@@ -86,8 +86,19 @@ app.add_middleware(
 )
 
 
+class ConversationMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
 class InvestigateRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=4000)
+    conversation_history: list[ConversationMessageRequest] = Field(
+        default_factory=list,
+        max_length=20,
+    )
 
 
 class CleaningOperationRequest(BaseModel):
@@ -672,6 +683,9 @@ def agent_investigate(body: InvestigateRequest):
             body.question,
             stored.dataframe,
             document_context=stored.document_context,
+            conversation_history=[
+                message.model_dump() for message in body.conversation_history
+            ],
         )
         return {
             "question": payload["question"],
@@ -684,11 +698,14 @@ def agent_investigate(body: InvestigateRequest):
         logger.warning("Agent investigation rejected: code=%s", exc.code)
         if exc.code in {
             "invalid_question",
+            "invalid_conversation_history",
             "missing_dataframe",
             "invalid_dataframe",
             "empty_dataset",
         }:
             status = 400
+        elif exc.code == "llm_rate_limited":
+            status = 429
         elif exc.code.startswith("llm_"):
             status = 502
         else:

@@ -1,6 +1,9 @@
 import json
 import logging
+import math
 import os
+import re
+import time
 import traceback
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -12,6 +15,7 @@ from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
 MAX_REQUEST_ATTEMPTS = 2
 RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+MAX_RATE_LIMIT_RETRY_DELAY_SECONDS = 30
 
 # Load .env from the Tablyze project root.
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
@@ -38,6 +42,27 @@ def _timeout_seconds() -> int:
         return max(1, int(os.getenv("LLM_TIMEOUT_SECONDS", "60")))
     except ValueError:
         return 60
+
+
+def _rate_limit_retry_delay(exc: HTTPError, error_body: str) -> float:
+    """Return the provider's suggested cooldown, bounded by the request timeout."""
+
+    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            pass
+
+    match = re.search(
+        r"try again in\s+(\d+(?:\.\d+)?)\s*s(?:econds?)?",
+        error_body,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return float(match.group(1))
+
+    return 1.0
 
 
 def _request_json(
@@ -67,11 +92,27 @@ def _request_json(
                 attempt + 1 < MAX_REQUEST_ATTEMPTS
                 and exc.code in RETRYABLE_HTTP_STATUSES
             ):
-                logger.warning(
-                    "Transient LLM API response (HTTP %s); retrying once.",
-                    exc.code,
-                )
-                continue
+                if exc.code == 429:
+                    retry_delay = math.ceil(
+                        _rate_limit_retry_delay(exc, error_body)
+                    )
+                    max_allowed_delay = min(
+                        MAX_RATE_LIMIT_RETRY_DELAY_SECONDS,
+                        float(timeout),
+                    )
+                    if retry_delay <= max_allowed_delay:
+                        logger.warning(
+                            "LLM API rate limit reached; retrying after %.1f seconds.",
+                            retry_delay,
+                        )
+                        time.sleep(retry_delay)
+                        continue
+                else:
+                    logger.warning(
+                        "Transient LLM API response (HTTP %s); retrying once.",
+                        exc.code,
+                    )
+                    continue
 
             logger.error("========== LLM API ERROR ==========")
             logger.error("HTTP Status: %s", exc.code)

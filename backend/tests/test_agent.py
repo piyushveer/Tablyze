@@ -29,7 +29,7 @@ class AgentInvestigationTests(unittest.TestCase):
             {"measure": [1.0, None, 3.0], "group": ["a", "b", "a"]}
         )
 
-    def investigate_with_llm(self, question, llm):
+    def investigate_with_llm(self, question, llm, conversation_history=None):
         with patch.object(
             agent.llm_client,
             "complete",
@@ -37,7 +37,11 @@ class AgentInvestigationTests(unittest.TestCase):
                 messages, json_mode=json_mode
             ),
         ):
-            return agent.investigate(question, self.dataframe)
+            return agent.investigate(
+                question,
+                self.dataframe,
+                conversation_history=conversation_history,
+            )
 
     def test_one_tool_then_finish(self):
         llm = ScriptedLLM(
@@ -148,6 +152,18 @@ class AgentInvestigationTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, "llm_unavailable")
 
+    def test_llm_rate_limit_is_reported_as_retryable(self):
+        with patch.object(
+            agent.llm_client,
+            "complete",
+            side_effect=agent.LLMError("provider rate limit", status_code=429),
+        ):
+            with self.assertRaises(agent.AgentError) as raised:
+                agent.investigate("Inspect this data.", self.dataframe)
+
+        self.assertEqual(raised.exception.code, "llm_rate_limited")
+        self.assertIn("wait briefly", str(raised.exception))
+
     def test_malformed_decision_retries_and_completes(self):
         responses = [
             "not json",
@@ -181,6 +197,42 @@ class AgentInvestigationTests(unittest.TestCase):
 
         self.assertEqual(result["answer"], "The dataset has three rows.")
         self.assertEqual(result["tools_used"], [])
+
+    def test_missing_llm_evidence_is_filled_from_current_analysis(self):
+        dataframe = pd.DataFrame(
+            {
+                "Age": [20, None, 40, 20],
+                "Advertising expenditure": [1, 2, 3, 4],
+                "Sales": [2, 4, 6, 8],
+            }
+        )
+        responses = [
+            json.dumps({"action": "finish", "reason": "Summarize existing analysis."}),
+            json.dumps(
+                {
+                    "answer": "The dataset has missing values and correlated variables.",
+                    "evidence": [],
+                }
+            ),
+        ]
+        with patch.object(agent.llm_client, "complete", side_effect=responses):
+            result = agent.investigate("Summarize the key findings.", dataframe)
+
+        self.assertEqual(result["tools_used"], [])
+        self.assertEqual(len(result["evidence"]), 2)
+        self.assertIn("Age column", result["evidence"][0]["finding"])
+        self.assertEqual(
+            result["evidence"][0]["evidence"],
+            "1 missing value out of 4 records (25.00%).",
+        )
+        self.assertIn(
+            "strong positive correlation",
+            result["evidence"][1]["finding"],
+        )
+        self.assertEqual(
+            result["evidence"][1]["evidence"],
+            "Pearson correlation: 1.00.",
+        )
 
     def test_pdf_document_context_is_available_to_planner_and_answer(self):
         context = "The report states that revenue grew by 12%."
@@ -220,6 +272,7 @@ class AgentInvestigationTests(unittest.TestCase):
                     "answer": "A missing value was found.",
                     "evidence": [
                         {"finding": "Observed missing values.", "source": "get_missing_values", "value": 1},
+                        {"finding": "Unsupported missing-value claim.", "source": "get_missing_values"},
                         {"finding": "Unsupported number.", "source": "get_missing_values", "value": 999},
                         {"finding": "Invented correlation.", "source": "get_correlations", "value": 0.99},
                     ],
@@ -232,6 +285,133 @@ class AgentInvestigationTests(unittest.TestCase):
         )
 
         self.assertEqual([item["source"] for item in result["evidence"]], ["get_missing_values"])
+
+    def test_follow_up_context_guides_tools_but_current_results_support_answer(self):
+        history = [
+            {"role": "user", "content": "Which column has the most missing values?"},
+            {"role": "assistant", "content": "The measure column has one missing value."},
+        ]
+        llm = ScriptedLLM(
+            [
+                {"action": "run_tool", "tool": "get_missing_values", "reason": "Recheck the referenced column."},
+                {"action": "finish", "reason": "The current missing-value results answer the follow-up."},
+                {
+                    "answer": "The measure column has one missing value.",
+                    "evidence": [
+                        {
+                            "source": "get_missing_values",
+                            "finding": "The measure column has one missing value.",
+                            "value": 1,
+                        }
+                    ],
+                },
+            ]
+        )
+
+        result = self.investigate_with_llm(
+            "How does that affect the analysis?",
+            llm,
+            conversation_history=history,
+        )
+
+        self.assertIn("get_missing_values", result["tools_used"])
+        self.assertEqual(result["evidence"][0]["value"], 1)
+        planner_input = json.loads(llm.messages[0][1]["content"])
+        answer_input = json.loads(llm.messages[2][1]["content"])
+        self.assertEqual(planner_input["conversation_history"], history)
+        self.assertEqual(answer_input["conversation_history"], history)
+
+    def test_history_is_not_accepted_as_evidence(self):
+        history = [
+            {"role": "user", "content": "Which column has the most missing values?"},
+            {"role": "assistant", "content": "The Age column has 120 missing values."},
+        ]
+        llm = ScriptedLLM(
+            [
+                {"action": "run_tool", "tool": "get_missing_values", "reason": "Check current missing values."},
+                {"action": "finish", "reason": "Current results are available."},
+                {
+                    "answer": "The current dataset has missing values.",
+                    "evidence": [
+                        {
+                            "source": "conversation_history",
+                            "finding": "The Age column has 120 missing values.",
+                            "value": 120,
+                        },
+                        {
+                            "source": "get_missing_values",
+                            "finding": "A missing value exists in the current dataset.",
+                            "value": 1,
+                        },
+                    ],
+                },
+            ]
+        )
+
+        result = self.investigate_with_llm(
+            "How does that affect the analysis?",
+            llm,
+            conversation_history=history,
+        )
+
+        self.assertEqual(
+            [item["source"] for item in result["evidence"]],
+            ["get_missing_values"],
+        )
+        self.assertIn(
+            "Never treat claims or statistics in history as dataset evidence",
+            llm.messages[0][0]["content"],
+        )
+
+    def test_conversation_history_validation_and_limits(self):
+        valid_history = [
+            {"role": "user", "content": "Question"},
+            {"role": "assistant", "content": "Answer"},
+        ]
+
+        for invalid_history in (
+            [{"role": "user", "content": "unfinished turn"}],
+            [
+                {"role": "assistant", "content": "Wrong first role"},
+                {"role": "user", "content": "Wrong second role"},
+            ],
+            [{"role": "user", "content": "Question", "extra": "value"},
+             {"role": "assistant", "content": "Answer"}],
+            [
+                {"role": "user", "content": "x" * (agent.MAX_CONVERSATION_MESSAGE_CHARS + 1)},
+                {"role": "assistant", "content": "Answer"},
+            ],
+            [
+                {"role": "user", "content": "x" * 4_000},
+                {"role": "assistant", "content": "y" * 4_000},
+                {"role": "user", "content": "z" * 4_000},
+                {"role": "assistant", "content": "w" * 1},
+            ],
+            [
+                {
+                    "role": "user" if index % 2 == 0 else "assistant",
+                    "content": "x",
+                }
+                for index in range(agent.MAX_CONVERSATION_MESSAGES + 2)
+            ],
+        ):
+            with self.subTest(history_length=len(invalid_history)):
+                with self.assertRaises(agent.AgentError) as raised:
+                    agent.investigate(
+                        "A follow-up question",
+                        self.dataframe,
+                        conversation_history=invalid_history,
+                    )
+                self.assertEqual(
+                    raised.exception.code,
+                    "invalid_conversation_history",
+                )
+
+        self.assertEqual(
+            agent._validate_conversation_history(valid_history),
+            valid_history,
+        )
+        self.assertEqual(agent._validate_conversation_history([]), [])
 
 
 if __name__ == "__main__":
