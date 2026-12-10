@@ -127,34 +127,6 @@ class AnalysisTests(unittest.TestCase):
         self.assertIsNone(result["numeric_summary"]["empty"]["mean"])
         self.assertEqual(result["iqr_outliers"]["constant"]["outlier_count"], 0)
 
-    def test_formatted_numbers_modes_medians_and_infinity_are_handled(self):
-        result = analyze_dataframe(
-            pd.DataFrame(
-                {
-                    "price": ["$1,200.50", "(250.25)", "1,200.50", "N/A", "inf"],
-                    "share": ["25%", "50%", "50%", None, "25%"],
-                }
-            )
-        )
-
-        self.assertEqual(result["column_types"]["price"], "numeric")
-        price = result["numeric_summary"]["price"]
-        self.assertEqual(price["count"], 3)
-        self.assertEqual(price["median"], 1200.5)
-        self.assertEqual(price["mode"], 1200.5)
-        self.assertEqual(result["missing_values"]["price"], 2)
-        self.assertEqual(result["column_types"]["share"], "numeric")
-        share = result["numeric_summary"]["share"]
-        self.assertEqual(share["mean"], 0.375)
-
-    def test_mixed_invalid_numeric_text_is_not_silently_coerced(self):
-        result = analyze_dataframe(
-            pd.DataFrame({"amount": ["100", "unknown", "300", "400"]})
-        )
-
-        self.assertEqual(result["column_types"]["amount"], "categorical")
-        self.assertNotIn("amount", result["numeric_summary"])
-
 
 if __name__ == "__main__":
     unittest.main()

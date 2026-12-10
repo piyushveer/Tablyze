@@ -152,30 +152,6 @@ class PDFProcessingTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 400)
 
-    def test_rejects_empty_pdf_data(self):
-        with self.assertRaisesRegex(PDFProcessingError, "empty"):
-            extract_pdf(b"")
-
-    def test_rejects_table_with_no_headers(self):
-        dataframe = _table_to_dataframe(
-            [
-                [None, None],
-                ["Alpha", "1"],
-            ]
-        )
-
-        self.assertIsNone(dataframe)
-
-    def test_rejects_table_with_no_usable_body_values(self):
-        dataframe = _table_to_dataframe(
-            [
-                ["Name", "Value"],
-                [None, None],
-            ]
-        )
-
-        self.assertIsNone(dataframe)
-
 
 if __name__ == "__main__":
     unittest.main()

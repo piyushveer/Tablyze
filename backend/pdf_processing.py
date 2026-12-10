@@ -39,7 +39,6 @@ def _clean_cell(value: Any) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
     return text or None
 
 
@@ -65,13 +64,6 @@ def _table_to_dataframe(rows: list[list[Any]]) -> pd.DataFrame | None:
 
     width = len(normalized_rows[0])
     if width == 0:
-        return None
-
-    if any(len(row) > width for row in normalized_rows):
-        raise PDFProcessingError(
-            "A PDF table contains rows with inconsistent column counts."
-        )
-    if not any(value is not None for value in normalized_rows[0]):
         return None
 
     raw_headers = normalized_rows[0]
@@ -102,18 +94,13 @@ def _table_to_dataframe(rows: list[list[Any]]) -> pd.DataFrame | None:
 
 def extract_pdf(pdf_bytes: bytes) -> PDFExtraction:
     """Extract searchable text and structurally consistent PDF tables."""
-    if not isinstance(pdf_bytes, bytes) or not pdf_bytes:
-        raise PDFProcessingError("The uploaded PDF is empty.", 400)
-    if b"%PDF-" not in pdf_bytes[:1024]:
-        raise PDFProcessingError("The uploaded file is not a valid PDF.", 400)
-
     try:
         document = fitz.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
         raise PDFProcessingError("The uploaded file is not a valid PDF.", 400) from exc
 
     try:
-        if document.needs_pass or getattr(document, "is_encrypted", False):
+        if document.needs_pass:
             raise PDFProcessingError("Password-protected PDFs are not supported.", 400)
         if document.page_count == 0:
             raise PDFProcessingError("The PDF contains no pages.", 422)
@@ -157,11 +144,6 @@ def extract_pdf(pdf_bytes: bytes) -> PDFExtraction:
 
     matching_tables = next(iter(tables_by_headers.values()))
     dataframe = pd.concat(matching_tables, ignore_index=True)
-    dataframe = dataframe.replace(r"^\s*$", pd.NA, regex=True)
-    if dataframe.empty or dataframe.columns.empty:
-        raise PDFProcessingError("No usable tabular data was found in this PDF.")
-    if dataframe.dropna(how="all").empty:
-        raise PDFProcessingError("No usable values were found in the extracted PDF table.")
 
     document_text = "\n\n".join(
         f"Page {page_number}\n{text}"

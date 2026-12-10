@@ -135,11 +135,6 @@ async def upload(file: UploadFile = File(...)):
                 content={"error": f"{file_type} files must be 10 MB or smaller."},
                 status_code=413,
             )
-        if not file_bytes:
-            return JSONResponse(
-                content={"error": f"The uploaded {file_type} file is empty."},
-                status_code=400,
-            )
 
         # ------------------------------------------------------------------
         # Try fetching cached analysis results for this exact CSV content.
@@ -178,16 +173,6 @@ async def upload(file: UploadFile = File(...)):
                     status_code=exc.status_code,
                 )
             df = extraction.dataframe
-            if (
-                not isinstance(df, pd.DataFrame)
-                or df.empty
-                or df.columns.empty
-                or df.dropna(how="all").empty
-            ):
-                return JSONResponse(
-                    content={"error": "No usable tabular data was found in this PDF."},
-                    status_code=422,
-                )
             document_context = extraction.document_text
             pdf_metadata = {
                 "pages": extraction.page_count,
@@ -197,11 +182,6 @@ async def upload(file: UploadFile = File(...)):
             }
         else:
             try:
-                if b"%PDF-" in file_bytes[:1024]:
-                    return JSONResponse(
-                        content={"error": "The file has a PDF signature but was uploaded as CSV. Please upload it as a PDF."},
-                        status_code=400,
-                    )
                 df = pd.read_csv(io.BytesIO(file_bytes))
             except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as exc:
                 return JSONResponse(

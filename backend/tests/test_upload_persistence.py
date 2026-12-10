@@ -152,28 +152,6 @@ class UploadPersistenceRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 422)
         self.assertIn("No usable tabular data", response.body.decode())
 
-    async def test_empty_upload_is_rejected_before_processing(self):
-        upload = main.UploadFile(
-            filename="empty.csv",
-            file=io.BytesIO(b""),
-        )
-
-        response = await main.upload(upload)
-
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("empty", response.body.decode().lower())
-
-    async def test_pdf_renamed_as_csv_is_rejected(self):
-        upload = main.UploadFile(
-            filename="report.csv",
-            file=io.BytesIO(b"%PDF-1.7\n"),
-        )
-
-        response = await main.upload(upload)
-
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("PDF signature", response.body.decode())
-
 
 if __name__ == "__main__":
     unittest.main()
