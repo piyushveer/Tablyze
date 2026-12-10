@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -31,7 +32,7 @@ class LLMClientTests(unittest.TestCase):
 
     def test_ollama_request_shape(self):
         response = {"message": {"content": '{"ok": true}'} }
-        with patch.dict(os.environ, {"LLM_PROVIDER": "ollama", "LLM_MODEL": "local-model", "LLM_BASE_URL": "http://localhost:11434", "LLM_TIMEOUT_SECONDS": "12"}, clear=True):
+        with patch.dict(os.environ, {"LLM_PROVIDER": "ollama", "LLM_MODEL": "local-model", "OLLAMA_BASE_URL": "http://localhost:11434", "LLM_TIMEOUT_SECONDS": "12"}, clear=True):
             with patch("agent.llm_client.urlopen", return_value=FakeResponse(response)) as request:
                 result = llm_client.complete(self.messages, json_mode=True)
 
@@ -90,7 +91,15 @@ class LLMClientTests(unittest.TestCase):
 
         payload = json.loads(request.call_args.args[0].data.decode("utf-8"))
         self.assertEqual(result, '{"ok": true}')
-        self.assertIn("models/gemini-model:generateContent?key=secret", request.call_args.args[0].full_url)
+        self.assertIn(
+            "models/gemini-model:generateContent",
+            request.call_args.args[0].full_url,
+        )
+        self.assertNotIn("secret", request.call_args.args[0].full_url)
+        self.assertEqual(
+            request.call_args.args[0].get_header("X-goog-api-key"),
+            "secret",
+        )
         self.assertEqual(payload["generationConfig"]["responseMimeType"], "application/json")
         self.assertEqual(payload["systemInstruction"]["parts"][0]["text"], "Be precise.")
 
@@ -107,7 +116,16 @@ class LLMClientTests(unittest.TestCase):
         with patch.dict(os.environ, {"LLM_PROVIDER": "ollama"}, clear=True):
             with patch(
                 "agent.llm_client.urlopen",
-                side_effect=[FakeResponse({}, 503), FakeResponse(response)],
+                side_effect=[
+                    urllib.error.HTTPError(
+                        "http://localhost:11434/api/chat",
+                        503,
+                        "Service Unavailable",
+                        {},
+                        io.BytesIO(b"temporary failure"),
+                    ),
+                    FakeResponse(response),
+                ],
             ) as request:
                 self.assertEqual(llm_client.complete(self.messages), "ok")
         self.assertEqual(request.call_count, 2)

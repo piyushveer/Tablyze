@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 
 
 logger = logging.getLogger(__name__)
+MAX_REQUEST_ATTEMPTS = 2
+RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 
 # Load .env from the Tablyze project root.
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
@@ -53,44 +55,62 @@ def _request_json(
         method="POST",
     )
 
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            response_text = response.read().decode("utf-8")
-            return json.loads(response_text)
+    for attempt in range(MAX_REQUEST_ATTEMPTS):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                response_text = response.read().decode("utf-8")
+                return json.loads(response_text)
 
-    except HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
+        except HTTPError as exc:
+            error_body = exc.read().decode("utf-8", errors="replace")
+            if (
+                attempt + 1 < MAX_REQUEST_ATTEMPTS
+                and exc.code in RETRYABLE_HTTP_STATUSES
+            ):
+                logger.warning(
+                    "Transient LLM API response (HTTP %s); retrying once.",
+                    exc.code,
+                )
+                continue
 
-        logger.error("========== LLM API ERROR ==========")
-        logger.error("HTTP Status: %s", exc.code)
-        logger.error("Error Details: %s", error_body)
-        logger.error("===================================")
+            logger.error("========== LLM API ERROR ==========")
+            logger.error("HTTP Status: %s", exc.code)
+            logger.error("Error Details: %s", error_body)
+            logger.error("===================================")
 
-        raise LLMError(
-            f"LLM API returned HTTP {exc.code}: {error_body[:500]}",
-            status_code=exc.code,
-        ) from exc
+            raise LLMError(
+                f"LLM API returned HTTP {exc.code}: {error_body[:500]}",
+                status_code=exc.code,
+            ) from exc
 
-    except URLError as exc:
-        logger.exception("Unable to connect to the LLM API.")
+        except URLError as exc:
+            if attempt + 1 < MAX_REQUEST_ATTEMPTS:
+                logger.warning("Transient LLM connection error; retrying once.")
+                continue
+            logger.exception("Unable to connect to the LLM API.")
 
-        raise LLMError(
-            f"Could not connect to the LLM API: {exc.reason}"
-        ) from exc
+            raise LLMError(
+                f"Could not connect to the LLM API: {exc.reason}"
+            ) from exc
 
-    except json.JSONDecodeError as exc:
-        logger.exception("The LLM API returned invalid JSON.")
+        except json.JSONDecodeError as exc:
+            logger.exception("The LLM API returned invalid JSON.")
 
-        raise LLMError(
-            "The LLM API returned an invalid JSON response."
-        ) from exc
+            raise LLMError(
+                "The LLM API returned an invalid JSON response."
+            ) from exc
 
-    except TimeoutError as exc:
-        logger.exception("The LLM API request timed out.")
+        except TimeoutError as exc:
+            if attempt + 1 < MAX_REQUEST_ATTEMPTS:
+                logger.warning("LLM request timed out; retrying once.")
+                continue
+            logger.exception("The LLM API request timed out.")
 
-        raise LLMError(
-            "The LLM API request timed out."
-        ) from exc
+            raise LLMError(
+                "The LLM API request timed out."
+            ) from exc
+
+    raise LLMError("The LLM API request failed.")
 
 
 def _extract_openai_content(response: dict) -> str:

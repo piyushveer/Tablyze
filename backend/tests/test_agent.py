@@ -29,6 +29,16 @@ class AgentInvestigationTests(unittest.TestCase):
             {"measure": [1.0, None, 3.0], "group": ["a", "b", "a"]}
         )
 
+    def investigate_with_llm(self, question, llm):
+        with patch.object(
+            agent.llm_client,
+            "complete",
+            side_effect=lambda messages, json_mode=False: llm.chat(
+                messages, json_mode=json_mode
+            ),
+        ):
+            return agent.investigate(question, self.dataframe)
+
     def test_one_tool_then_finish(self):
         llm = ScriptedLLM(
             [
@@ -38,7 +48,9 @@ class AgentInvestigationTests(unittest.TestCase):
             ]
         )
 
-        result = agent.investigate("Which columns have missing values?", self.dataframe, llm)
+        result = self.investigate_with_llm(
+            "Which columns have missing values?", llm
+        )
 
         self.assertEqual(result["tools_used"], ["get_missing_values"])
         self.assertEqual(len(result["investigation"]), 1)
@@ -52,10 +64,13 @@ class AgentInvestigationTests(unittest.TestCase):
             ]
         )
 
-        result = agent.investigate("Is there anything to inspect?", self.dataframe, llm)
+        result = self.investigate_with_llm("Is there anything to inspect?", llm)
 
         self.assertEqual(result["tools_used"], [])
-        self.assertIn("Return valid JSON only", llm.messages[1][1]["content"])
+        self.assertIn(
+            "Return valid JSON only",
+            llm.messages[1][-1]["content"],
+        )
 
     def test_next_decision_receives_prior_actual_result(self):
         llm = ScriptedLLM(
@@ -67,7 +82,7 @@ class AgentInvestigationTests(unittest.TestCase):
             ]
         )
 
-        result = agent.investigate("What unusual patterns exist?", self.dataframe, llm)
+        result = self.investigate_with_llm("What unusual patterns exist?", llm)
 
         self.assertEqual(result["tools_used"], ["profile_dataset", "get_missing_values"])
         second_decision_user_message = llm.messages[1][1]["content"]
@@ -84,33 +99,42 @@ class AgentInvestigationTests(unittest.TestCase):
         )
 
         with patch.object(agent, "MAX_AGENT_STEPS", 2):
-            result = agent.investigate("Inspect this data.", self.dataframe, llm)
+            result = self.investigate_with_llm("Inspect this data.", llm)
 
         self.assertEqual(len(result["tools_used"]), 2)
-        self.assertIn("limit reached (2 steps)", result["answer"])
+        self.assertEqual(
+            [step["tool"] for step in result["investigation"]],
+            ["profile_dataset", "get_missing_values"],
+        )
         self.assertEqual(len(llm.messages), 3)
 
     def test_invalid_tool_is_not_executed(self):
         llm = ScriptedLLM(
-            [{"action": "run_tool", "tool": "execute_python", "reason": "Try code."}]
+            [
+                {"action": "run_tool", "tool": "execute_python", "reason": "Try code."},
+                {"action": "run_tool", "tool": "execute_python", "reason": "Try again."},
+            ]
         )
 
         with patch.object(agent, "run_tool") as run_tool:
             with self.assertRaises(agent.AgentError) as raised:
-                agent.investigate("Inspect this data.", self.dataframe, llm)
+                self.investigate_with_llm("Inspect this data.", llm)
 
         run_tool.assert_not_called()
-        self.assertEqual(raised.exception.code, "invalid_tool_selection")
+        self.assertEqual(raised.exception.code, "llm_invalid_tool")
 
     def test_tool_failure_is_controlled(self):
         llm = ScriptedLLM(
-            [{"action": "run_tool", "tool": "profile_dataset", "reason": "Profile."}]
+            [
+                {"action": "run_tool", "tool": "profile_dataset", "reason": "Profile."},
+                {"action": "finish", "reason": "No other tool is needed."},
+            ]
         )
         with patch.object(agent, "run_tool", side_effect=RuntimeError("private details")):
             with self.assertRaises(agent.AgentError) as raised:
-                agent.investigate("Inspect this data.", self.dataframe, llm)
+                self.investigate_with_llm("Inspect this data.", llm)
 
-        self.assertEqual(raised.exception.code, "tool_failure")
+        self.assertEqual(raised.exception.code, "no_successful_tools")
         self.assertNotIn("private details", str(raised.exception))
 
     def test_llm_failure_is_reported_as_unavailable(self):
@@ -162,7 +186,18 @@ class AgentInvestigationTests(unittest.TestCase):
         context = "The report states that revenue grew by 12%."
         responses = [
             json.dumps({"action": "finish", "reason": "The context answers the question."}),
-            json.dumps({"answer": "Revenue grew by 12%.", "evidence": []}),
+            json.dumps(
+                {
+                    "answer": "Revenue grew by 12%.",
+                    "evidence": [
+                        {
+                            "source": "document_context",
+                            "finding": "Page 1: revenue grew by 12%.",
+                            "value": "12%",
+                        }
+                    ],
+                }
+            ),
         ]
         with patch.object(agent.llm_client, "complete", side_effect=responses) as complete:
             result = agent.investigate(
@@ -174,6 +209,7 @@ class AgentInvestigationTests(unittest.TestCase):
         self.assertIn(context, complete.call_args_list[0].args[0][1]["content"])
         self.assertIn(context, complete.call_args_list[1].args[0][1]["content"])
         self.assertEqual(result["answer"], "Revenue grew by 12%.")
+        self.assertEqual(result["evidence"][0]["source"], "document_context")
 
     def test_evidence_must_reference_an_executed_tool(self):
         llm = ScriptedLLM(
@@ -191,7 +227,9 @@ class AgentInvestigationTests(unittest.TestCase):
             ]
         )
 
-        result = agent.investigate("Which columns have missing values?", self.dataframe, llm)
+        result = self.investigate_with_llm(
+            "Which columns have missing values?", llm
+        )
 
         self.assertEqual([item["source"] for item in result["evidence"]], ["get_missing_values"])
 

@@ -288,7 +288,26 @@ def synthesize_answer(
     if not isinstance(evidence, list):
         evidence = []
 
-    valid_evidence: list[dict[str, str]] = []
+    executed_results = {
+        output["tool"]: output["result"]
+        for output in tool_outputs
+        if isinstance(output, dict)
+        and isinstance(output.get("tool"), str)
+        and output.get("result") is not None
+    }
+
+    def contains_value(expected: Any, result: Any) -> bool:
+        if isinstance(result, dict):
+            return any(contains_value(expected, value) for value in result.values())
+        if isinstance(result, (list, tuple)):
+            return any(contains_value(expected, value) for value in result)
+        if isinstance(expected, bool) or isinstance(result, bool):
+            return isinstance(expected, bool) and isinstance(result, bool) and expected == result
+        if isinstance(expected, (int, float)) and isinstance(result, (int, float)):
+            return expected == result
+        return type(expected) is type(result) and expected == result
+
+    valid_evidence: list[dict[str, Any]] = []
 
     for item in evidence:
         if not isinstance(item, dict):
@@ -297,13 +316,26 @@ def synthesize_answer(
         source = item.get("source")
         finding = item.get("finding")
 
-        if isinstance(source, str) and isinstance(finding, str):
-            valid_evidence.append(
-                {
-                    "source": source,
-                    "finding": finding,
-                }
-            )
+        if not isinstance(source, str) or not isinstance(finding, str):
+            continue
+        if source in executed_results:
+            if "value" in item and not contains_value(
+                item["value"], executed_results[source]
+            ):
+                continue
+        elif source == "document_context" and document_context:
+            if "value" in item and str(item["value"]) not in document_context:
+                continue
+        else:
+            continue
+
+        valid_item: dict[str, Any] = {
+            "source": source,
+            "finding": finding,
+        }
+        if "value" in item:
+            valid_item["value"] = item["value"]
+        valid_evidence.append(valid_item)
 
     return {
         "answer": answer,

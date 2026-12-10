@@ -12,6 +12,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { FadeInUp } from "./AnimatedContainer";
 import KeyValueTable from "./KeyValueTable";
 import SectionCard from "./SectionCard";
 
@@ -315,7 +316,7 @@ export default function AdvancedAnalytics({
   }));
 
   return (
-    <div className="mt-6">
+    <FadeInUp className="mt-6">
       <SectionCard
         title="Advanced analytics"
         subtitle="Explore distributions, outliers, grouped summaries, and time-based changes."
@@ -550,6 +551,6 @@ export default function AdvancedAnalytics({
           ) : null}
         </div>
       </SectionCard>
-    </div>
+    </FadeInUp>
   );
 }
