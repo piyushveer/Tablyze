@@ -20,6 +20,7 @@ import OnboardingSection from "./components/OnboardingSection";
 import { StaggerContainer } from "./components/AnimatedContainer";
 import ExportReportButton from "./components/ExportReportButton";
 import DataAgentSection from "./components/DataAgentSection";
+import DataExplorer from "./components/DataExplorer";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -658,6 +659,14 @@ export default function Home() {
                       hint="Rows duplicated across all columns"
                     />
                   </div>
+
+                  <DataExplorer
+                    key={uploadSession}
+                    datasetVersion={uploadSession}
+                    initialColumns={derived?.dataPreview?.length
+                      ? Object.keys(derived.dataPreview[0])
+                      : []}
+                  />
 
                   {derived?.pdfMetadata ? (
                     <div className="mt-4 rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm text-gray-600">
