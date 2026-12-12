@@ -22,6 +22,21 @@ import ExportReportButton from "./components/ExportReportButton";
 import DataAgentSection from "./components/DataAgentSection";
 import DataExplorer from "./components/DataExplorer";
 
+type ImagePreview = {
+  previewId: string;
+  filename: string;
+  rows: number;
+  columns: number;
+  dataPreview: Record<string, unknown>[];
+  dataPreviewTruncated: boolean;
+  tablesFound: number;
+  lowConfidence: boolean;
+};
+
+function isImageFile(file: File): boolean {
+  return /\.(png|jpe?g)$/i.test(file.name);
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -32,6 +47,7 @@ export default function Home() {
   const MAX_FILE_SIZE = 10 * 1024 * 1024;
   const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
+  const [imagePreview, setImagePreview] = useState<ImagePreview | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -53,7 +69,8 @@ export default function Home() {
     return (
       candidate.type === "text/csv" ||
       fileName.endsWith(".csv") ||
-      fileName.endsWith(".pdf")
+      fileName.endsWith(".pdf") ||
+      /\.(png|jpe?g)$/.test(fileName)
     );
   };
 
@@ -61,6 +78,7 @@ export default function Home() {
     if (!selected) {
       setFile(null);
       setSelectedFileName(null);
+      setImagePreview(null);
       return;
     }
 
@@ -69,6 +87,7 @@ export default function Home() {
       setFile(null);
       setSelectedFileName(null);
       setResult(null);
+      setImagePreview(null);
       return;
     }
 
@@ -77,11 +96,13 @@ export default function Home() {
       setFile(null);
       setSelectedFileName(null);
       setResult(null);
+      setImagePreview(null);
       return;
     }
 
     setUploadError(null);
     setShowMissingRecords(false);
+    setImagePreview(null);
     setFile(selected);
     setSelectedFileName(formatFileLabel(selected));
     setResult(null);
@@ -186,6 +207,9 @@ export default function Home() {
 
       const formData = new FormData();
       formData.append("file", file);
+      if (isImageFile(file)) {
+        formData.append("mode", "image-preview");
+      }
 
       const res = await fetch("/api/upload", {
         method: "POST",
@@ -203,9 +227,41 @@ export default function Home() {
         setResult(null);
         uploadFailed = true;
       } else {
-        setResult(data);
-        setShowMissingRecords(false);
-        setUploadSession((session) => session + 1);
+        if (isImageFile(file)) {
+          const previewData = asRecord(data);
+          const previewRows = Array.isArray(previewData?.data_preview)
+            ? previewData.data_preview.filter(
+                (row): row is Record<string, unknown> =>
+                  row !== null && typeof row === "object" && !Array.isArray(row)
+              )
+            : [];
+          if (
+            typeof previewData?.preview_id !== "string" ||
+            typeof previewData.filename !== "string" ||
+            typeof previewData.rows !== "number" ||
+            typeof previewData.columns !== "number"
+          ) {
+            throw new Error("The image extraction service returned an invalid preview.");
+          }
+          const imageMetadata = asRecord(previewData.image_metadata);
+          setImagePreview({
+            previewId: previewData.preview_id,
+            filename: previewData.filename,
+            rows: previewData.rows,
+            columns: previewData.columns,
+            dataPreview: previewRows,
+            dataPreviewTruncated: previewData.data_preview_truncated === true,
+            tablesFound:
+              typeof imageMetadata?.tables_found === "number"
+                ? imageMetadata.tables_found
+                : 1,
+            lowConfidence: imageMetadata?.low_confidence === true,
+          });
+        } else {
+          setResult(asRecord(data));
+          setShowMissingRecords(false);
+          setUploadSession((session) => session + 1);
+        }
         uploadSucceeded = true;
       }
     } catch {
@@ -224,6 +280,79 @@ export default function Home() {
       processingRef.current = false;
     }
   }, [file]);
+
+  const confirmImageUpload = useCallback(async () => {
+    if (!imagePreview || processingRef.current) return;
+
+    processingRef.current = true;
+    setUploadError(null);
+    setUploadStatus("processing");
+    setCurrentStage("uploading");
+    setIsUploading(true);
+    try {
+      const formData = new FormData();
+      formData.append("mode", "image-confirm");
+      formData.append("preview_id", imagePreview.previewId);
+      const response = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      const data: unknown = await response.json();
+      const record = asRecord(data);
+      if (!response.ok) {
+        throw new Error(
+          typeof record?.error === "string"
+            ? record.error
+            : "The extracted table could not be analyzed."
+        );
+      }
+      if (!record) {
+        throw new Error("The analysis service returned an invalid response.");
+      }
+      setResult(record);
+      setImagePreview(null);
+      setShowMissingRecords(false);
+      setUploadSession((session) => session + 1);
+      setUploadStatus("done");
+    } catch (error) {
+      setUploadError(
+        error instanceof Error
+          ? error.message
+          : "The extracted table could not be analyzed."
+      );
+      setUploadStatus("error");
+    } finally {
+      setIsUploading(false);
+      processingRef.current = false;
+    }
+  }, [imagePreview]);
+
+  const cancelImagePreview = useCallback(async () => {
+    if (!imagePreview) return;
+    const formData = new FormData();
+    formData.append("mode", "image-cancel");
+    formData.append("preview_id", imagePreview.previewId);
+    try {
+      const response = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      if (!response.ok) {
+        const data = asRecord(await response.json());
+        setUploadError(
+          typeof data?.error === "string"
+            ? data.error
+            : "The image preview could not be cleared."
+        );
+      }
+    } catch {
+      setUploadError("The image preview could not be cleared.");
+    } finally {
+      setImagePreview(null);
+      setFile(null);
+      setSelectedFileName(null);
+    }
+  }, [imagePreview]);
 
   const derived = useMemo(() => {
     if (!result || typeof result !== "object") return null;
@@ -385,14 +514,14 @@ export default function Home() {
         <div className="bg-white shadow-sm border border-gray-200 rounded-2xl p-4 sm:p-6">
           <DashboardShell
             title="Tablyze"
-            subtitle="Upload a CSV or PDF and explore dataset profiling results."
+            subtitle="Upload a CSV, PDF, or table image and explore dataset profiling results."
           >
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-4">
                 <div
                   role="button"
                   tabIndex={0}
-                  aria-label="Upload CSV or PDF file"
+                  aria-label="Upload CSV, PDF, or image file"
                   onClick={() => fileInputRef.current?.click()}
                   onKeyDown={handleDropZoneKeyDown}
                   onDrop={handleDrop}
@@ -407,7 +536,7 @@ export default function Home() {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".csv,.pdf,application/pdf,text/csv"
+                    accept=".csv,.pdf,.png,.jpg,.jpeg,application/pdf,text/csv,image/png,image/jpeg"
                     disabled={isUploading}
                     onChange={handleInputChange}
                     className="hidden"
@@ -424,13 +553,14 @@ export default function Home() {
                       </svg>
                     </div>
                     <span className="text-base font-semibold text-gray-900">
-                      Drag and drop your CSV or PDF here, or{" "}
+                      Drag and drop a CSV, PDF, or table image here, or{" "}
                       <span className="text-gray-900 underline underline-offset-2 decoration-gray-300 hover:decoration-gray-900 transition-all duration-200">
                         browse files
                       </span>
                     </span>
                     <span className="text-sm text-gray-500">
-                      CSV or selectable-table PDFs, up to 10 MB. Scanned or text-only PDFs aren’t supported.
+                      CSV, selectable-table PDFs, or PNG/JPG/JPEG table images, up to 10 MB.
+                      Scanned PDFs aren’t supported.
                     </span>
                     <span className={`mt-3 inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition-all duration-200 ${
                       selectedFileName
@@ -460,7 +590,7 @@ export default function Home() {
                   <div className="flex flex-wrap items-center gap-3">
                     <button
                       onClick={uploadFile}
-                      disabled={!file || isUploading}
+                      disabled={!file || isUploading || Boolean(imagePreview)}
                       className={`
                         inline-flex items-center justify-center gap-2
                         px-6 py-3 rounded-xl text-base font-semibold
@@ -468,7 +598,7 @@ export default function Home() {
                         transition-all duration-200 ease-in-out
                         focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-900 focus-visible:ring-offset-2
                         ${
-                          !file || isUploading
+                          !file || isUploading || Boolean(imagePreview)
                             ? "bg-gray-300 text-gray-500 cursor-not-allowed shadow-none"
                             : "bg-gray-900 text-white hover:bg-gray-800 active:bg-gray-900 active:scale-[0.98]"
                         }
@@ -496,7 +626,11 @@ export default function Home() {
                               d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
                             />
                           </svg>
-                          Analyzing…
+                          {imagePreview
+                            ? "Analyzing…"
+                            : file && isImageFile(file)
+                              ? "Extracting…"
+                              : "Analyzing…"}
                         </>
                       ) : (
                         <>
@@ -514,7 +648,7 @@ export default function Home() {
                               d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"
                             />
                           </svg>
-                          Upload
+                          {file && isImageFile(file) ? "Extract table" : "Upload"}
                         </>
                       )}
                     </button>
@@ -544,6 +678,7 @@ export default function Home() {
                         setSelectedFileName(null);
                         setUploadError(null);
                         setResult(null);
+                        setImagePreview(null);
                         setUploadStatus("idle");
                       }}
                     />
@@ -553,6 +688,56 @@ export default function Home() {
 
               {isUploading ? (
                 <UploadProgress currentStage={currentStage} status={uploadStatus} />
+              ) : null}
+
+              {imagePreview ? (
+                <section
+                  className="rounded-xl border border-gray-200 bg-white p-4 sm:p-5"
+                  aria-label="Extracted image table preview"
+                >
+                  <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 className="text-base font-semibold text-gray-900">
+                        Review extracted table
+                      </h2>
+                      <p className="mt-1 text-sm text-gray-600">
+                        {imagePreview.rows} data rows and {imagePreview.columns} columns detected
+                        from {imagePreview.tablesFound} table
+                        {imagePreview.tablesFound === 1 ? "" : "s"}.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={confirmImageUpload}
+                        disabled={isUploading}
+                        className="rounded-lg bg-gray-900 px-4 py-2 text-sm font-semibold text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:bg-gray-400"
+                      >
+                        Continue to analysis
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cancelImagePreview}
+                        disabled={isUploading}
+                        className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:text-gray-400"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                  {imagePreview.lowConfidence ? (
+                    <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                      Some text may be unclear. Review the extracted values before continuing.
+                    </p>
+                  ) : null}
+                  {imagePreview.dataPreviewTruncated ? (
+                    <p className="mb-2 text-xs text-gray-500">
+                      Showing the first {imagePreview.dataPreview.length} rows of{" "}
+                      {imagePreview.rows}.
+                    </p>
+                  ) : null}
+                  <KeyValueTable rows={imagePreview.dataPreview} />
+                </section>
               ) : null}
 
               {errorMessage ? (

@@ -10,6 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import main  # noqa: E402
 from pdf_processing import PDFExtraction, PDFProcessingError  # noqa: E402
+from image_processing import (  # noqa: E402
+    ImageTableExtraction,
+    PendingImagePreview,
+)
 from persistence import SupabasePersistenceError  # noqa: E402
 
 
@@ -151,6 +155,83 @@ class UploadPersistenceRouteTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 422)
         self.assertIn("No usable tabular data", response.body.decode())
+
+    async def test_image_preview_extracts_without_running_analytics(self):
+        upload = main.UploadFile(
+            filename="students.png",
+            file=io.BytesIO(b"image bytes"),
+        )
+        extraction = ImageTableExtraction(
+            dataframe=pd.DataFrame({"Name": ["Asha"], "Score": [91]}),
+            table_count=1,
+            content_type="image/png",
+            low_confidence=False,
+        )
+
+        with (
+            patch.object(main, "run_in_threadpool", new_callable=AsyncMock) as worker,
+            patch.object(main.image_preview_store, "add", return_value="preview-123"),
+            patch.object(main, "analyze_dataframe") as analyze,
+        ):
+            worker.return_value = extraction
+            result = await main.preview_image_upload(upload)
+
+        self.assertEqual(result["preview_id"], "preview-123")
+        self.assertEqual(result["rows"], 1)
+        self.assertEqual(result["columns"], 2)
+        self.assertEqual(result["data_preview"], [{"Name": "Asha", "Score": 91}])
+        analyze.assert_not_called()
+
+    async def test_confirmed_image_uses_existing_analysis_and_persistence(self):
+        dataframe = pd.DataFrame({"Name": ["Asha"], "Score": [91]})
+        preview = PendingImagePreview(
+            filename="students.jpg",
+            image_bytes=b"image bytes",
+            content_type="image/jpeg",
+            dataframe=dataframe,
+            table_count=1,
+            low_confidence=False,
+        )
+        analysis = {"rows": 1, "columns": 2}
+
+        with (
+            patch.object(main.image_preview_store, "get", return_value=preview),
+            patch.object(main.image_preview_store, "remove") as remove,
+            patch.object(main, "analyze_dataframe", return_value=analysis),
+            patch.object(main.dataset_store, "set_dataset") as set_dataset,
+            patch.object(
+                main,
+                "run_in_threadpool",
+                new_callable=AsyncMock,
+                return_value="https://example.supabase.co/report.pdf",
+            ) as persist,
+        ):
+            result = await main.confirm_image_upload(
+                main.ImagePreviewConfirmRequest(preview_id="preview-123")
+            )
+
+        self.assertEqual(result["rows"], 1)
+        self.assertEqual(result["report_url"], "https://example.supabase.co/report.pdf")
+        set_dataset.assert_called_once()
+        persist.assert_awaited_once_with(
+            main.persist_dataset_analysis,
+            "students.jpg",
+            b"image bytes",
+            {**analysis, "image_metadata": {"tables_found": 1, "low_confidence": False}},
+            content_type="image/jpeg",
+        )
+        remove.assert_called_once_with("preview-123")
+
+    async def test_image_preview_rejects_unsupported_file_extensions(self):
+        upload = main.UploadFile(
+            filename="students.pdf",
+            file=io.BytesIO(b"not an image"),
+        )
+
+        response = await main.preview_image_upload(upload)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("PNG, JPG, or JPEG", response.body.decode())
 
 
 if __name__ == "__main__":

@@ -40,6 +40,11 @@ from persistence import (
 )
 from agent.agent import AgentError, investigate
 from agent.state import DatasetRevisionConflict, dataset_store
+from image_processing import (
+    ImagePreviewStore,
+    ImageProcessingError,
+    extract_image_tables,
+)
 from pdf_processing import PDFProcessingError, extract_pdf
 
 # Configure structured logging
@@ -119,6 +124,13 @@ class AdvancedAnalyticsRequest(BaseModel):
     trend_metric: str | None = None
     trend_aggregation: str = "sum"
     granularity: str = "monthly"
+
+
+class ImagePreviewConfirmRequest(BaseModel):
+    preview_id: str = Field(..., min_length=1, max_length=64)
+
+
+image_preview_store = ImagePreviewStore()
 
 
 @app.get("/")
@@ -295,6 +307,116 @@ async def upload(file: UploadFile = File(...)):
             content={"error": "The upload could not be processed."},
             status_code=500,
         )
+
+
+@app.post("/upload/image/preview")
+async def preview_image_upload(file: UploadFile = File(...)):
+    try:
+        if not file.filename:
+            return JSONResponse(
+                content={"error": "Please upload a PNG, JPG, or JPEG image."},
+                status_code=400,
+            )
+        if Path(file.filename).suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+            return JSONResponse(
+                content={"error": "Please upload a PNG, JPG, or JPEG image."},
+                status_code=400,
+            )
+
+        chunks = []
+        total_bytes = 0
+        while chunk := await file.read(1024 * 1024):
+            total_bytes += len(chunk)
+            if total_bytes > MAX_UPLOAD_BYTES:
+                return JSONResponse(
+                    content={"error": "Image files must be 10 MB or smaller."},
+                    status_code=413,
+                )
+            chunks.append(chunk)
+        image_bytes = b"".join(chunks)
+        extraction = await run_in_threadpool(
+            extract_image_tables,
+            image_bytes,
+        )
+        preview_id = image_preview_store.add(
+            file.filename,
+            image_bytes,
+            extraction,
+        )
+        preview_limit = 100
+        return {
+            "preview_id": preview_id,
+            "filename": file.filename,
+            "rows": len(extraction.dataframe),
+            "columns": len(extraction.dataframe.columns),
+            "column_names": [str(column) for column in extraction.dataframe.columns],
+            "data_preview": _records(extraction.dataframe.head(preview_limit)),
+            "data_preview_truncated": len(extraction.dataframe) > preview_limit,
+            "image_metadata": {
+                "tables_found": extraction.table_count,
+                "low_confidence": extraction.low_confidence,
+            },
+        }
+    except ImageProcessingError as exc:
+        return JSONResponse(
+            content={"error": str(exc)},
+            status_code=exc.status_code,
+        )
+    except Exception:
+        logger.exception("Unexpected error while extracting uploaded image")
+        return JSONResponse(
+            content={"error": "The image table could not be extracted."},
+            status_code=500,
+        )
+
+
+@app.post("/upload/image/confirm")
+async def confirm_image_upload(body: ImagePreviewConfirmRequest):
+    try:
+        preview = image_preview_store.get(body.preview_id)
+        normalized_dataframe = normalize_missing_values(preview.dataframe)
+        result = analyze_dataframe(normalized_dataframe)
+        result["image_metadata"] = {
+            "tables_found": preview.table_count,
+            "low_confidence": preview.low_confidence,
+        }
+        dataset_store.set_dataset(
+            normalized_dataframe,
+            preview.filename,
+            column_types=result.get("column_types"),
+        )
+        report_url = await run_in_threadpool(
+            persist_dataset_analysis,
+            preview.filename,
+            preview.image_bytes,
+            result,
+            content_type=preview.content_type,
+        )
+        image_preview_store.remove(body.preview_id)
+        return {**result, "report_url": report_url}
+    except ImageProcessingError as exc:
+        return JSONResponse(
+            content={"error": str(exc)},
+            status_code=exc.status_code,
+        )
+    except SupabaseConfigurationError as exc:
+        logger.error("Supabase configuration error: %s", exc)
+        return JSONResponse(content={"error": str(exc)}, status_code=503)
+    except SupabasePersistenceError as exc:
+        logger.exception("Supabase persistence failed for image upload")
+        return JSONResponse(content={"error": str(exc)}, status_code=502)
+    except Exception:
+        logger.exception("Unexpected error while confirming image upload")
+        return JSONResponse(
+            content={"error": "The extracted image table could not be analyzed."},
+            status_code=500,
+        )
+
+
+@app.post("/upload/image/cancel")
+async def cancel_image_preview(body: ImagePreviewConfirmRequest):
+    image_preview_store.remove(body.preview_id)
+    return {"cancelled": True}
 
 
 EXPLORER_CATEGORICAL_VALUE_LIMIT = 500

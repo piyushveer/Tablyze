@@ -7,20 +7,56 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export async function POST(request: NextRequest) {
   try {
     const formData = await request.formData();
+    const mode = formData.get("mode");
     const uploadedFile = formData.get("file");
+    let path = "/upload";
+    let body: BodyInit;
+    const headers: Record<string, string> = {};
 
-    if (!(uploadedFile instanceof File)) {
-      return NextResponse.json(
-        { error: "No CSV or PDF file was provided for upload." },
-        { status: 400 }
-      );
-    }
+    if (mode === "image-confirm" || mode === "image-cancel") {
+      const previewId = formData.get("preview_id");
+      if (typeof previewId !== "string" || !previewId) {
+        return NextResponse.json(
+          { error: "The image preview is no longer available. Upload it again." },
+          { status: 400 }
+        );
+      }
+      path = `/upload/image/${mode === "image-confirm" ? "confirm" : "cancel"}`;
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify({ preview_id: previewId });
+    } else {
+      if (!(uploadedFile instanceof File)) {
+        return NextResponse.json(
+          { error: "No CSV, PDF, or image file was provided for upload." },
+          { status: 400 }
+        );
+      }
+      if (uploadedFile.size > 10 * 1024 * 1024) {
+        return NextResponse.json(
+          { error: "Files must be 10 MB or smaller." },
+          { status: 413 }
+        );
+      }
 
-    if (uploadedFile.size > 10 * 1024 * 1024) {
-      return NextResponse.json(
-        { error: "Files must be 10 MB or smaller." },
-        { status: 413 }
-      );
+      const extension = uploadedFile.name.toLowerCase().split(".").pop();
+      if (mode === "image-preview") {
+        if (!["png", "jpg", "jpeg"].includes(extension || "")) {
+          return NextResponse.json(
+            { error: "Please choose a PNG, JPG, or JPEG image." },
+            { status: 400 }
+          );
+        }
+        path = "/upload/image/preview";
+      } else if (extension !== "csv" && extension !== "pdf") {
+        return NextResponse.json(
+          { error: "Please choose a valid CSV or PDF file." },
+          { status: 400 }
+        );
+      }
+
+      const backendFormData = new FormData();
+      backendFormData.append("file", uploadedFile, uploadedFile.name);
+      body = backendFormData;
     }
 
     // Determine the backend URL.
@@ -31,19 +67,17 @@ export async function POST(request: NextRequest) {
       process.env.NEXT_PUBLIC_API_URL ||
       "http://127.0.0.1:8000";
 
-    console.log(`[Upload Proxy] Forwarding to backend: ${backendUrl}/upload`);
-
-    const backendFormData = new FormData();
-    backendFormData.append("file", uploadedFile, uploadedFile.name);
+    console.log(`[Upload Proxy] Forwarding to backend: ${backendUrl}${path}`);
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 60000); // 60s timeout
 
     let upstreamResponse: Response;
     try {
-      upstreamResponse = await fetch(`${backendUrl}/upload`, {
+      upstreamResponse = await fetch(`${backendUrl}${path}`, {
         method: "POST",
-        body: backendFormData,
+        headers,
+        body,
         signal: controller.signal,
       });
     } finally {
