@@ -299,6 +299,7 @@ async def upload(file: UploadFile = File(...)):
 
 EXPLORER_CATEGORICAL_VALUE_LIMIT = 500
 EXPLORER_CATEGORICAL_THRESHOLD = 100
+VALUE_FIND_CHUNK_ROWS = 50_000
 
 
 def _explorer_column_types(dataframe: pd.DataFrame, known_types: dict | None) -> dict[str, str]:
@@ -345,6 +346,11 @@ def explore_dataset(
     sort_order: str = "asc",
     filters: str | None = None,
     filter_columns: str | None = None,
+    columns: str | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+    match_column: str | None = None,
+    match_value: str | None = None,
 ):
     stored = dataset_store.get_cleaning_state()
     if stored is None:
@@ -353,15 +359,70 @@ def explore_dataset(
         raise HTTPException(status_code=400, detail="Page must be at least 1.")
     if page_size not in {10, 25, 50, 100}:
         raise HTTPException(status_code=400, detail="Page size must be 10, 25, 50, or 100.")
+    if (offset is None) != (limit is None):
+        raise HTTPException(
+            status_code=400,
+            detail="Offset and limit must be provided together.",
+        )
+    if offset is not None:
+        if page != 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Use either page-based or offset-based row selection, not both.",
+            )
+        if offset < 0 or limit is None or limit < 1 or limit > 100:
+            raise HTTPException(
+                status_code=400,
+                detail="Row offset must be non-negative and limit must be between 1 and 100.",
+            )
     if sort_order not in {"asc", "desc"}:
         raise HTTPException(status_code=400, detail="Sort order must be 'asc' or 'desc'.")
 
-    dataframe = stored.dataframe
+    dataframe = stored.dataframe.reset_index(drop=True)
     column_names = [str(column) for column in dataframe.columns]
+    original_row_numbers = pd.Series(
+        range(1, len(dataframe) + 1),
+        index=dataframe.index,
+    )
     column_types = _explorer_column_types(dataframe, stored.column_types)
     valid_columns = set(column_names)
     query_filters = _decode_list_parameter(filters, "Filters")
     requested_filter_columns = _decode_list_parameter(filter_columns, "Filter columns")
+    requested_columns = _decode_list_parameter(columns, "Columns")
+
+    if columns is None:
+        selected_columns = column_names
+    else:
+        if not requested_columns:
+            raise HTTPException(
+                status_code=400,
+                detail="Select at least one existing column.",
+            )
+        for column in requested_columns:
+            if not isinstance(column, str):
+                raise HTTPException(status_code=400, detail="Column names must be strings.")
+            if column not in valid_columns:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Column '{column}' does not exist.",
+                )
+        if len(set(requested_columns)) != len(requested_columns):
+            raise HTTPException(status_code=400, detail="Columns must not contain duplicates.")
+        selected_columns = requested_columns
+
+    if (match_column is None) != (match_value is None):
+        raise HTTPException(
+            status_code=400,
+            detail="Match column and match value must be provided together.",
+        )
+    if match_column is not None:
+        if match_column not in valid_columns:
+            raise HTTPException(status_code=400, detail="Lookup column does not exist.")
+        if not match_value or len(match_value) > 1000:
+            raise HTTPException(
+                status_code=400,
+                detail="Lookup value must contain between 1 and 1,000 characters.",
+            )
 
     if sort_by is not None and sort_by not in valid_columns:
         raise HTTPException(status_code=400, detail="Sort column does not exist.")
@@ -444,6 +505,10 @@ def explore_dataset(
                 condition = text_series.str.casefold() == value.casefold()
         mask &= condition.fillna(False)
 
+    if match_column is not None and match_value is not None:
+        match_series = dataframe[match_column].astype("string").str.casefold()
+        mask &= match_series.eq(match_value.casefold()).fillna(False)
+
     filtered = dataframe.loc[mask]
     total_records = len(dataframe)
     matching_records = len(filtered)
@@ -466,9 +531,26 @@ def explore_dataset(
         ).index
         filtered = filtered.loc[order]
 
-    page_count = max(1, math.ceil(matching_records / page_size))
-    start = (page - 1) * page_size
-    page_rows = filtered.iloc[start : start + page_size]
+    effective_page_size = limit if limit is not None else page_size
+    start = offset if offset is not None else (page - 1) * effective_page_size
+    if offset is not None and matching_records and start >= matching_records:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Row {start + 1} is outside the {matching_records} matching rows. "
+                f"Valid row positions are 1 to {matching_records}."
+            ),
+        )
+    page_count = max(1, math.ceil(matching_records / effective_page_size))
+    page = start // effective_page_size + 1
+    page_end = start + effective_page_size
+    page_rows = filtered.iloc[start:page_end].loc[:, selected_columns]
+    row_numbers = (
+        original_row_numbers.loc[filtered.index]
+        .iloc[start:page_end]
+        .astype(int)
+        .tolist()
+    )
 
     categorical_options: dict[str, list] = {}
     truncated_options: list[str] = []
@@ -485,15 +567,96 @@ def explore_dataset(
 
     return {
         "column_names": column_names,
+        "selected_columns": selected_columns,
         "column_types": column_types,
         "rows": _records(page_rows),
+        "row_numbers": row_numbers,
         "total_records": total_records,
+        "total_columns": len(column_names),
         "matching_records": matching_records,
+        "row_offset": start,
         "page": page,
-        "page_size": page_size,
+        "page_size": effective_page_size,
         "page_count": page_count,
         "categorical_options": categorical_options,
         "categorical_options_truncated": truncated_options,
+    }
+
+
+@app.get("/dataset/find")
+def find_dataset_value(
+    value: str,
+    offset: int = 0,
+    limit: int = 100,
+):
+    stored = dataset_store.get_cleaning_state()
+    if stored is None:
+        raise HTTPException(status_code=400, detail="No dataset is currently loaded.")
+    if not value.strip() or len(value) > 1000:
+        raise HTTPException(
+            status_code=400,
+            detail="Search value must contain between 1 and 1,000 characters.",
+        )
+    if offset < 0:
+        raise HTTPException(status_code=400, detail="Match offset must be non-negative.")
+    if limit < 1 or limit > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Match limit must be between 1 and 100.",
+        )
+
+    dataframe = stored.dataframe.reset_index(drop=True)
+    search_value = value.casefold()
+    page_end = offset + limit
+    total_matches = 0
+    matches: list[dict[str, Any]] = []
+
+    for column_index in range(dataframe.shape[1]):
+        column_values = dataframe.iloc[:, column_index]
+        column_name = str(dataframe.columns[column_index])
+        for batch_start in range(0, len(dataframe), VALUE_FIND_CHUNK_ROWS):
+            batch_end = min(batch_start + VALUE_FIND_CHUNK_ROWS, len(dataframe))
+            matching_rows = (
+                column_values.iloc[batch_start:batch_end]
+                .astype("string")
+                .str.casefold()
+                .eq(search_value)
+                .fillna(False)
+                .to_numpy()
+                .nonzero()[0]
+            )
+            page_start = max(0, offset - total_matches)
+            page_stop = min(len(matching_rows), page_end - total_matches)
+            for row_offset in matching_rows[page_start:page_stop]:
+                row_index = batch_start + int(row_offset)
+                matches.append(
+                    {
+                        "row_number": row_index + 1,
+                        "column_number": column_index + 1,
+                        "column_name": column_name,
+                        "value": to_jsonable(column_values.iloc[row_index]),
+                    }
+                )
+            total_matches += len(matching_rows)
+
+    if total_matches and offset >= total_matches:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Match offset is outside the {total_matches} results. "
+                f"Valid match positions are 1 to {total_matches}."
+            ),
+        )
+
+    return {
+        "matches": matches,
+        "total_matches": total_matches,
+        "total_records": len(dataframe),
+        "total_columns": len(dataframe.columns),
+        "offset": offset,
+        "limit": limit,
+        "page": offset // limit + 1,
+        "page_count": max(1, math.ceil(total_matches / limit)),
     }
 
 
